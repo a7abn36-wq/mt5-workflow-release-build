@@ -1,0 +1,146 @@
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: 'comma list: compile,import,shots_dark,shots_light,prime,panel,demo_setup'
+        default: 'compile,import,shots_light,demo_setup'
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Materialize sources
+        shell: pwsh
+        env:
+          SRC_IND: ${{ secrets.SRC_IND }}
+          SRC_PANEL: ${{ secrets.SRC_PANEL }}
+          TOOL_IMPORT: ${{ secrets.TOOL_IMPORT }}
+          TOOL_SHOTS: ${{ secrets.TOOL_SHOTS }}
+          TOOL_PRIME: ${{ secrets.TOOL_PRIME }}
+          TOOL_PIPELINE: ${{ secrets.TOOL_PIPELINE }}
+          TOOL_DRIVE: ${{ secrets.TOOL_DRIVE }}
+          EXPORT_SCRIPT: ${{ secrets.EXPORT_SCRIPT }}
+        run: |
+          New-Item -ItemType Directory -Force src, tools | Out-Null
+          [IO.File]::WriteAllText("$PWD\src\BW_SessionSweepMap.mq5",  $env:SRC_IND)
+          [IO.File]::WriteAllText("$PWD\src\BW_AccountDashboard.mq5", $env:SRC_PANEL)
+          [IO.File]::WriteAllText("$PWD\tools\ImportCSV.mq5", $env:TOOL_IMPORT)
+          [IO.File]::WriteAllText("$PWD\tools\Shots.mq5",     $env:TOOL_SHOTS)
+          [IO.File]::WriteAllText("$PWD\tools\Prime.mq5",     $env:TOOL_PRIME)
+          [IO.File]::WriteAllText("$PWD\tools\pipeline.ps1",  $env:TOOL_PIPELINE)
+          [IO.File]::WriteAllText("$PWD\tools\drive.py",      $env:TOOL_DRIVE)
+          [IO.File]::WriteAllText("$PWD\tools\PackPrivate.ps1", $env:EXPORT_SCRIPT)
+
+      - name: Install MT5
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe -OutFile mt5setup.exe
+          Start-Process .\mt5setup.exe -ArgumentList '/auto' -Wait -NoNewWindow
+          Start-Sleep 30
+          Test-Path 'C:\Program Files\MetaTrader 5\terminal64.exe'
+
+      - name: Demo account wizard
+        if: contains(inputs.steps, 'prime') || contains(inputs.steps, 'panel') || contains(inputs.steps, 'demo_setup')
+        shell: pwsh
+        run: |
+          pip install pyautogui pillow | Out-Null
+          python tools/drive.py
+          Get-Process terminal64 -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+          Start-Sleep 8
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 5
+
+      - name: Initialize MT5 libraries without a demo account
+        if: "!contains(inputs.steps, 'prime') && !contains(inputs.steps, 'panel') && !contains(inputs.steps, 'demo_setup')"
+        shell: pwsh
+        run: |
+          Start-Process 'C:\Program Files\MetaTrader 5\terminal64.exe'
+          $ready = $false
+          for ($i=0; $i -lt 30 -and -not $ready; $i++) {
+            $ready = @(Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'MQL5\Include\Canvas\Canvas.mqh') }).Count -gt 0
+            if (-not $ready) { Start-Sleep 2 }
+          }
+          if (-not $ready) { throw 'MT5 standard library did not initialize' }
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+      - name: Compile
+        if: contains(inputs.steps, 'compile')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step compile
+
+      - name: Encrypt release binaries
+        if: contains(inputs.steps, 'compile')
+        shell: pwsh
+        env:
+          EX5_EXPORT_KEY: ${{ secrets.RELEASE_KEY }}
+        run: ./tools/PackPrivate.ps1
+
+      - name: Prepare encrypted historical chart input
+        if: contains(inputs.steps, 'import')
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.RELEASE_KEY }}
+          H1: ${{ secrets.HISTORY_1 }}
+          H2: ${{ secrets.HISTORY_2 }}
+          H3: ${{ secrets.HISTORY_3 }}
+        run: |
+          $p=[Convert]::FromBase64String($env:H1+$env:H2+$env:H3)
+          $key=[Convert]::FromBase64String($env:KEY)
+          $plain=[byte[]]::new($p.Length-28)
+          $aes=[System.Security.Cryptography.AesGcm]::new($key,16)
+          try {
+            $aes.Decrypt([byte[]]$p[0..11],[byte[]]$p[12..($p.Length-17)],[byte[]]$p[($p.Length-16)..($p.Length-1)],$plain,[Text.Encoding]::UTF8.GetBytes('mt5-history'))
+          } finally { $aes.Dispose() }
+          New-Item -ItemType Directory -Force data | Out-Null
+          [IO.File]::WriteAllBytes("$PWD\data\hd_2026.csv.gz",$plain)
+
+      - name: Import history
+        if: contains(inputs.steps, 'import')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step import
+
+      - name: Indicator shots dark
+        if: contains(inputs.steps, 'shots_dark')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step shots_dark
+
+      - name: Indicator shots light
+        if: contains(inputs.steps, 'shots_light')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step shots_light
+
+      - name: Prime demo account
+        if: contains(inputs.steps, 'prime')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step prime
+
+      - name: Panel shots
+        if: contains(inputs.steps, 'panel')
+        shell: pwsh
+        run: ./tools/pipeline.ps1 -Step panel
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-output
+          path: |
+            shots/*.png
+            shots/*.tpl
+            out/compile*.log
+            out/*.ex5.enc
+          if-no-files-found: warn
+
+      - name: Remove sources
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force src, tools, data, out\release -ErrorAction SilentlyContinue
+          Remove-Item -Force out\*.ex5 -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory | ForEach-Object { Remove-Item -Recurse -Force (Join-Path $_.FullName 'MQL5') -ErrorAction SilentlyContinue }
+          Remove-Item -Force out\*.mq5 -ErrorAction SilentlyContinue
+          Write-Host "sources removed from the runner"
